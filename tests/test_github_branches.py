@@ -171,7 +171,10 @@ class BranchCheckTests(unittest.TestCase):
                 text = json.dumps(body)
                 self.assertEqual(url in text, bool(prs))
                 self.assertEqual('Open pull requests' in text, bool(prs))
-                self.assertEqual('org/repo:topic' in text, bool(branches))
+                self.assertEqual('Repository:' in text, bool(branches))
+                self.assertEqual('"text": "org/repo"' in text, bool(branches))
+                self.assertEqual('Branch:' in text, bool(branches))
+                self.assertEqual('"text": "topic"' in text, bool(branches))
                 instructions = [item['content'][0]['content'][0]['text'] for item in body['content'][-1]['content']]
                 expected = [
                     'Check the PR status on GitHub;',

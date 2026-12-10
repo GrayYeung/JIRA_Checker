@@ -291,9 +291,14 @@ def add_comment(ticket: Issue, findings: GitHubFindings):
                 {"type": "text", "text": "Branches that still exist on GitHub but have no PR linked in Jira:"}
             ]},
             {"type": "bulletList", "content": [
-                {"type": "listItem", "content": [{"type": "paragraph", "content": [
-                    {"type": "text", "text": f"{branch.repository}:{branch.name}", "marks": [{"type": "code"}]}
-                ]}]}
+                {"type": "listItem", "content": [
+                    {"type": "paragraph", "content": [
+                        {"type": "text", "text": "Repository: ", "marks": [{"type": "strong"}]},
+                        {"type": "text", "text": branch.repository, "marks": [{"type": "code"}]},
+                        {"type": "text", "text": " | Branch: ", "marks": [{"type": "strong"}]},
+                        {"type": "text", "text": branch.name, "marks": [{"type": "code"}]},
+                    ]}
+                ]}
                 for branch in sorted(findings.unpaired_branches, key=lambda b: (b.repository, b.name))
             ]},
         ])
