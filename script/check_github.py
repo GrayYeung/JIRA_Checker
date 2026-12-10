@@ -1,16 +1,19 @@
 import json
 import logging
 import re
+from dataclasses import dataclass
+from typing import Optional
 
 import requests
 
-from constants import *
-from environment import *
+from constants import GH_FIELD, REVIEWER_FIELD, WHITELISTED_LABEL
+from environment import GITHUB_ORGANIZATION, JIRA_PROJECT_KEY
 from exception.exceptionmodel import UnexpectedException
 from github import github_client
 from github.githubmodel import GitHubSearchPullRequest, GitHubSearchIssuesResponse
-from jira import *
-from jira.jiramodel import *
+from jira import jira_client
+from jira.dev_summary_panel_model import GitHubBranch
+from jira.jiramodel import Issue, SearchTicketsParams, SearchTicketsResponse, UserAccount
 from .utils import print_conclusion, should_skip_by_label, should_skip_by_tailing_next_part, extract_assignee_id, \
     perform_transition, find_heading_ticket, determine_relationship
 
@@ -22,11 +25,15 @@ gh_field = GH_FIELD  # This is the field ID for the GitHub field in JIRA
 
 ####
 
+@dataclass
+class GitHubFindings:
+    open_prs: list[GitHubSearchPullRequest]
+    unpaired_branches: set[GitHubBranch]
+
+
 def check_for_github() -> bool:
-    """
-    Search GitHub directly for open or draft pull requests related to each JIRA issue.
-    """
-    logging.info("Checking for open git pull request... ⚠️")
+    """Check the ticket and its heading clones for open PRs, then for unpaired branches."""
+    logging.info("Checking for open PRs and existing branches without a linked PR... ⚠️")
 
     tickets = fetch_tickets()
     ticket_keys = [ticket.key for ticket in tickets]
@@ -49,15 +56,17 @@ def check_for_github() -> bool:
                 logging.info(f"[{ticket_key}] Skipping due to tailing 'Part N' cloned ticket...")
                 continue
 
-            open_prs = nest_check_open_prs(ticket, None)
-            if not open_prs:
-                logging.info(f"[{ticket_key}] No open Pull Request found. All good ✅")
+            result = nest_check(ticket)
+            if not result.open_prs and not result.unpaired_branches:
+                logging.info(f"[{ticket_key}] No open PRs or existing branches without a linked PR. All good ✅")
                 continue
 
-            logging.info(f"[{ticket_key}] Found {len(open_prs)} open pull requests ❌")
+            logging.info(
+                f"[{ticket_key}] Found {len(result.open_prs)} open pull requests, or {len(result.unpaired_branches)} unpaired branches ❌"
+            )
             ## Action
             do_transition(ticket_key)
-            add_comment(ticket, open_prs)
+            add_comment(ticket, result)
 
             bad_tickets.append(ticket_key)
 
@@ -95,6 +104,14 @@ def fetch_tickets() -> list[Issue]:
     return response.issues
 
 
+def nest_check(ticket: Issue) -> GitHubFindings:
+    open_prs = nest_check_open_prs(ticket, None)
+    if open_prs:
+        return GitHubFindings(open_prs=open_prs, unpaired_branches=set())
+
+    return GitHubFindings(open_prs=[], unpaired_branches=nest_check_non_merge_branches(ticket))
+
+
 def nest_check_open_prs(ticket: Issue, linked_ticket_key: Optional[str]) -> list[GitHubSearchPullRequest]:
     ticket_key = ticket.key
 
@@ -116,6 +133,40 @@ def nest_check_open_prs(ticket: Issue, linked_ticket_key: Optional[str]) -> list
 
     result = search_open_prs_from_github(ticket_key)
     logging.info(f"[{determine_relationship(ticket_key, linked_ticket_key)}] Open PRs: {len(result)}")
+    return result
+
+
+def nest_check_non_merge_branches(ticket: Issue, linked_ticket_key: Optional[str] = None) -> set[GitHubBranch]:
+    """Find live branches without a linked PR, checking heading tickets first."""
+
+    ## check heading ticket
+    heading_key = find_heading_ticket(ticket)
+    if heading_key:
+        logging.info(
+            f"[{determine_relationship(ticket.key, heading_key)}] Checking heading ticket for unpaired branches"
+        )
+        heading_ticket = jira_client.fetch_issue(heading_key)
+        heading_result = nest_check_non_merge_branches(heading_ticket, ticket.key)
+        if heading_result:
+            return heading_result
+
+    ## check this ticket
+    result: set[GitHubBranch] = set()
+    relationship = determine_relationship(ticket.key, linked_ticket_key)
+    branches: dict[GitHubBranch, set[str]] = jira_client.get_github_branch_pr_statuses(ticket.id)
+
+    for branch, statuses in branches.items():
+        if statuses:
+            continue
+        if not github_client.branch_exists(branch.repository, branch.name):
+            logging.info(f"[{relationship}] Ignoring stale Jira branch {branch.repository}:{branch.name}")
+            continue
+
+        logging.info(
+            f"[{relationship}] Confirmed GitHub branch {branch.repository}:{branch.name} has no PR linked in Jira"
+        )
+        result.add(branch)
+
     return result
 
 
@@ -210,11 +261,45 @@ def check_with_gh(url: str | None, ticket_key: str) -> bool:
     return False
 
 
-def add_comment(ticket: Issue, open_prs: list[GitHubSearchPullRequest]):
+def add_comment(ticket: Issue, findings: GitHubFindings):
     ticket_key = ticket.key
     user = jira_client.fetch_myself().display_name or "JIRA"
     assignee_id = extract_assignee_id(ticket)
     reviewer_id = extract_reviewer_id(ticket)
+
+    finding_sections = []
+    instructions = []
+    if findings.open_prs:
+        finding_sections.extend([
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "Open pull requests on this ticket or its heading clone:"}
+            ]},
+            {"type": "bulletList", "content": [
+                {"type": "listItem", "content": [{"type": "paragraph", "content": [
+                    {"type": "inlineCard", "attrs": {"url": pr.html_url}}
+                ]}]}
+                for pr in findings.open_prs
+            ]},
+        ])
+        instructions.extend([
+            "Check the PR status on GitHub;",
+            "Or, consider to convert the PR into DRAFT;",
+        ])
+    if findings.unpaired_branches:
+        finding_sections.extend([
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "Branches that still exist on GitHub but have no PR linked in Jira:"}
+            ]},
+            {"type": "bulletList", "content": [
+                {"type": "listItem", "content": [{"type": "paragraph", "content": [
+                    {"type": "text", "text": f"{branch.repository}:{branch.name}", "marks": [{"type": "code"}]}
+                ]}]}
+                for branch in sorted(findings.unpaired_branches, key=lambda b: (b.repository, b.name))
+            ]},
+        ])
+        instructions.extend([
+            "Review the items listed above before marking the ticket complete;",
+        ])
 
     comment = {
         "version": 1,
@@ -261,53 +346,7 @@ def add_comment(ticket: Issue, open_prs: list[GitHubSearchPullRequest]):
                     }
                 ]
             }] if reviewer_id else []),
-            {
-                "type": "paragraph",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "GitHub Search found some pull requests that are still "
-                    },
-                    {
-                        "type": "text",
-                        "text": "OPEN",
-                        "marks": [
-                            {
-                                "type": "underline"
-                            }
-                        ]
-                    },
-                    {
-                        "type": "text",
-                        "text": " on this Done ticket or its heading clone:"
-                    }
-                ]
-            },
-            {
-                "type": "bulletList",
-                "content": [
-                    {
-                        "type": "listItem",
-                        "content": [
-                            {
-                                "type": "paragraph",
-                                "content": [
-                                    {
-                                        "type": "inlineCard",
-                                        "attrs": {
-                                            "url": pr.html_url
-                                        }
-                                    },
-                                    {
-                                        "type": "text",
-                                        "text": " "
-                                    }
-                                ]
-                            }
-                        ]
-                    } for pr in open_prs if not None
-                ]
-            },
+            *finding_sections,
             {
                 "type": "paragraph",
                 "content": []
@@ -324,34 +363,12 @@ def add_comment(ticket: Issue, open_prs: list[GitHubSearchPullRequest]):
             {
                 "type": "bulletList",
                 "content": [
-                    {
-                        "type": "listItem",
-                        "content": [
-                            {
-                                "type": "paragraph",
-                                "content": [
-                                    {
-                                        "type": "text",
-                                        "text": "Check the PR status on GitHub;"
-                                    }
-                                ]
-                            }
-                        ]
-                    },
-                    {
-                        "type": "listItem",
-                        "content": [
-                            {
-                                "type": "paragraph",
-                                "content": [
-                                    {
-                                        "type": "text",
-                                        "text": "Or, consider to convert the PR into DRAFT;"
-                                    }
-                                ]
-                            }
-                        ]
-                    },
+                    *[
+                        {"type": "listItem", "content": [
+                            {"type": "paragraph", "content": [{"type": "text", "text": instruction}]}
+                        ]}
+                        for instruction in instructions
+                    ],
                     {
                         "type": "listItem",
                         "content": [

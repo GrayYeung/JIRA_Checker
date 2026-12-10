@@ -2,6 +2,12 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 
 
+@dataclass(frozen=True)
+class GitHubBranch:
+    repository: str
+    name: str
+
+
 #### DevSummaryPanelOneClickUrls DTOs ####
 ## From GraphQL
 
