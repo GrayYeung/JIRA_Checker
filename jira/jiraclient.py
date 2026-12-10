@@ -4,6 +4,7 @@ from typing import Mapping, cast
 
 import requests
 
+from exception.exceptionmodel import UnexpectedException
 from .dev_summary_panel_model import *
 from .jiramodel import *
 
@@ -125,6 +126,44 @@ class JiraClient:
         response = requests.post(url, headers=self.__create_header(), json=payload.to_dict())
         response.raise_for_status()
         return response.json()
+
+    def get_github_branch_pr_statuses(self, issue_id: str) -> dict[GitHubBranch, set[str]]:
+        """Map each GitHub branch to its linked PR statuses; an empty set means no linked PRs."""
+        query = """
+            query BranchPRs($issueId: ID!) {
+                developmentInformation(issueId: $issueId) {
+                    details {
+                        instanceTypes {
+                            id
+                            devStatusErrorMessages
+                            repository { name branches { name pullRequests { status } } }
+                        }
+                    }
+                }
+            }
+        """
+        response = self.invoke_graphql(GraphqlQueryParam('BranchPRs', query, {'issueId': issue_id}))
+        if response.get('errors'):
+            raise UnexpectedException(f"Jira branch query failed for issue {issue_id}: {response['errors']}")
+
+        result: dict[GitHubBranch, set[str]] = {}
+        try:
+            for provider in response['data']['developmentInformation']['details']['instanceTypes']:
+                if provider['id'] != 'com.github.integration.production':
+                    continue
+                if provider['devStatusErrorMessages']:
+                    raise UnexpectedException(f"GitHub branch data incomplete: {provider['devStatusErrorMessages']}")
+                for repo in provider['repository']:
+                    for branch in repo['branches']:
+                        branch_ref = GitHubBranch(repository=repo['name'], name=branch['name'])
+                        statuses = result.setdefault(branch_ref, set())
+                        for pr in branch['pullRequests']:
+                            if not isinstance(pr['status'], str) or not pr['status']:
+                                raise UnexpectedException(f"Missing PR status for {repo['name']}:{branch['name']}")
+                            statuses.add(pr['status'].upper())
+        except (KeyError, TypeError) as e:
+            raise UnexpectedException(f"Incomplete Jira branch response for issue {issue_id}: {e}") from e
+        return result
 
     def get_dev_summary_panel_one_click_urls(self, issue_id: str) -> DevSummaryPanelResponse:
         operation_name = 'DevSummaryPanelOneClickUrls'
